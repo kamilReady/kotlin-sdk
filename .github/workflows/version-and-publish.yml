@@ -15,13 +15,35 @@ env:
   CI: "true"
 
 jobs:
-  build:
-    # Runs on merge commits of `release/v*` PRs. `Extract version` confirms the PR through the API.
-    if: contains(github.event.head_commit.message, 'from tkhq/release/v')
+  # Outputs the head branch of the `release/` PR merged as `GITHUB_SHA`, or "" for other pushes.
+  release-pr:
     runs-on: ubuntu-latest
     permissions:
       contents: read
       pull-requests: read
+    outputs:
+      head_ref: ${{ steps.lookup.outputs.head_ref }}
+    steps:
+      - name: Find release PR
+        id: lookup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          filter="[.[] | select(.merged_at != null and .merge_commit_sha == \"${GITHUB_SHA}\" and .base.ref == \"main\" and .head.repo.full_name == \"${GITHUB_REPOSITORY}\" and (.head.ref | startswith(\"release/\")))][0].head.ref // \"\""
+
+          result=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" --jq "${filter}")
+
+          if [[ -z "${result}" ]]; then
+            echo "No merged release PR for ${GITHUB_SHA}; nothing to release."
+          fi
+
+          echo "head_ref=${result}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: release-pr
+    if: needs.release-pr.outputs.head_ref != ''
+    runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.extract-version.outputs.version }}
     steps:
@@ -63,17 +85,8 @@ jobs:
       - name: Extract version from branch name
         id: extract-version
         env:
-          GH_TOKEN: ${{ github.token }}
+          HEAD_REF: ${{ needs.release-pr.outputs.head_ref }}
         run: |
-          # Head branch of the same-repo PR whose merge commit is `GITHUB_SHA`.
-          HEAD_REF=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" --jq \
-            "[.[] | select(.merged_at != null and .merge_commit_sha == \"${GITHUB_SHA}\" and .base.ref == \"main\" and .head.repo.full_name == \"${GITHUB_REPOSITORY}\")][0].head.ref // \"\"")
-
-          if [[ "$HEAD_REF" != release/* ]]; then
-            echo "::error::${GITHUB_SHA} is not the merge commit of a release/ PR (got: ${HEAD_REF:-none})"
-            exit 1
-          fi
-
           VERSION="${HEAD_REF#release/}"
 
           if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -121,6 +134,7 @@ jobs:
     needs: build
     runs-on:
       group: package-deploy
+    # Deploys only from `main`.
     environment: production
 
     steps:
